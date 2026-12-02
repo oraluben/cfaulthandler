@@ -7,6 +7,21 @@ stack. In addition, some changes were needed to adapt cfaulthandler to run as a
 3rd-party module, rather than being built into the Python interpreter like
 faulthandler is.
 
+This fork builds and runs on Python 3.11 and on Python 3.14+:
+
+- On 3.11-3.13 the original in-process implementation below is used. Helpers
+  that were private-but-exported in 3.11 either became public under a new name
+  in 3.13 (version-guarded below) or moved into interpreter internal headers,
+  in which case they are reimplemented here with the public C API (the PyTime
+  timeout conversion and the PyMem string copy).
+- On 3.14+ CPython rewrote faulthandler's stack dumper, moved it into
+  interpreter-internal headers and stopped exporting it, so a third-party
+  extension can no longer print Python tracebacks from a signal handler.
+  CPython 3.14's built-in faulthandler module gained this fork's features in
+  exchange (native "C stack trace" output, dump_c_stack(), chainable register()
+  and unregister()). cfaulthandler therefore forwards its whole public API to
+  the built-in module on 3.14+; see the shim right below the includes.
+
 Copyright (c) 2001, 2002, 2003, 2004, 2005, 2006, 2007, 2008, 2009, 2010,
 2011, 2012, 2013, 2014, 2015, 2016, 2017, 2018, 2019, 2020, 2021, 2022, 2023
 Python Software Foundation; All Rights Reserved
@@ -15,9 +30,11 @@ Python Software Foundation; All Rights Reserved
 #include <Python.h>
 
 #include <execinfo.h>
+#include <math.h>                 // isnan()
 #include <object.h>
 #include <signal.h>
 #include <signal.h>
+#include <stdint.h>               // int64_t
 #include <stdlib.h>               // abort()
 #if defined(HAVE_PTHREAD_SIGMASK) && !defined(HAVE_BROKEN_PTHREAD_SIGMASK) && defined(HAVE_PTHREAD_H)
 #  include <pthread.h>
@@ -49,6 +66,123 @@ Python Software Foundation; All Rights Reserved
       with enable(), not using register() */
 #  define CFAULTHANDLER_USER
 #endif
+
+
+/* ===========================================================================
+ * Python 3.14+ : forward everything to the interpreter's built-in faulthandler
+ * ===========================================================================
+ *
+ * Verified against CPython 3.14.9 (uv build) with `nm -D libpython3.14.so`:
+ * of the internal functions this fork was built on, only _Py_write_noraise is
+ * still exported. The new dumper exports just _Py_InitDumpStack() and
+ * _Py_DumpStack(fd), and the latter prints a native ("C") stack trace only;
+ * the Python-level dump (_Py_DumpTracebackThreads) is a local symbol.
+ *
+ * CPython 3.14's Modules/faulthandler.c meanwhile exposes as public Python
+ * callables exactly what this fork provided: enable()/dump_traceback() now
+ * also print the native C stack trace, plus dump_c_stack(), unregister() and
+ * the _fatal_error_c_thread() test hook. So the correct, maintainable fix for
+ * an extension module is to delegate to it instead of poking at internals:
+ * users keep one API (`cfaulthandler.enable()` etc.), and get the
+ * interpreter's own, symbol-resolved native stack output.
+ *
+ * The forwarding is one line per function and the public surface is identical
+ * to the legacy implementation (same names, same arguments, same docstrings
+ * are available on the built-in counterparts).
+ */
+#if PY_VERSION_HEX >= 0x030E0000
+
+static PyObject *
+cf_builtin_faulthandler(PyObject *self, PyObject *args, PyObject *kwargs,
+                        const char *name)
+{
+    (void)self;
+    PyObject *module = PyImport_ImportModule("faulthandler");
+    if (module == NULL) {
+        return NULL;
+    }
+    PyObject *func = PyObject_GetAttrString(module, name);
+    Py_DECREF(module);
+    if (func == NULL) {
+        return NULL;
+    }
+    PyObject *result = PyObject_Call(func, args, kwargs);
+    Py_DECREF(func);
+    return result;
+}
+
+#define CF_FORWARD(name)                                                     \
+    static PyObject *                                                        \
+    cfaulthandler_forward_##name(PyObject *self, PyObject *args,             \
+                                 PyObject *kwargs)                           \
+    {                                                                        \
+        return cf_builtin_faulthandler(self, args, kwargs, #name);           \
+    }
+
+CF_FORWARD(enable)
+CF_FORWARD(disable)
+CF_FORWARD(is_enabled)
+CF_FORWARD(dump_traceback)
+CF_FORWARD(dump_traceback_later)
+CF_FORWARD(cancel_dump_traceback_later)
+CF_FORWARD(register)
+CF_FORWARD(unregister)
+/* Test hooks used by test_cfaulthandler.py, also present in the built-in. */
+CF_FORWARD(_read_null)
+CF_FORWARD(_sigsegv)
+CF_FORWARD(_fatal_error_c_thread)
+CF_FORWARD(_sigabrt)
+CF_FORWARD(_sigfpe)
+CF_FORWARD(_stack_overflow)
+CF_FORWARD(_raise_exception)
+
+#define CF_FORWARDED(name, doc)                                              \
+    {#name, _PyCFunction_CAST(cfaulthandler_forward_##name),                 \
+     METH_VARARGS | METH_KEYWORDS, PyDoc_STR(doc)}
+
+static PyMethodDef module_methods[] = {
+    CF_FORWARDED(enable, "enable(file=sys.stderr, all_threads=True): forward "
+                         "to the built-in faulthandler (Python 3.14+)."),
+    CF_FORWARDED(disable, "disable(): forward to the built-in faulthandler."),
+    CF_FORWARDED(is_enabled, "is_enabled(): forward to the built-in faulthandler."),
+    CF_FORWARDED(dump_traceback, "dump_traceback(file=sys.stderr, all_threads=True): "
+                                 "forward to the built-in faulthandler."),
+    CF_FORWARDED(dump_traceback_later, "dump_traceback_later(timeout, repeat=False, "
+                                       "file=sys.stderr, exit=False): forward to the "
+                                       "built-in faulthandler."),
+    CF_FORWARDED(cancel_dump_traceback_later, "cancel_dump_traceback_later(): forward "
+                                              "to the built-in faulthandler."),
+    CF_FORWARDED(register, "register(signum, file=sys.stderr, all_threads=True, "
+                           "chain=False): forward to the built-in faulthandler."),
+    CF_FORWARDED(unregister, "unregister(signum): forward to the built-in faulthandler."),
+    CF_FORWARDED(_read_null, "_read_null(): test hook, built-in faulthandler."),
+    CF_FORWARDED(_sigsegv, "_sigsegv(release_gil=False): test hook, built-in faulthandler."),
+    CF_FORWARDED(_fatal_error_c_thread, "_fatal_error_c_thread(): test hook, built-in faulthandler."),
+    CF_FORWARDED(_sigabrt, "_sigabrt(): test hook, built-in faulthandler."),
+    CF_FORWARDED(_sigfpe, "_sigfpe(): test hook, built-in faulthandler."),
+    CF_FORWARDED(_stack_overflow, "_stack_overflow(): test hook, built-in faulthandler."),
+    CF_FORWARDED(_raise_exception, "_raise_exception(): test hook, built-in faulthandler."),
+    {NULL, NULL, 0, NULL}
+};
+
+static struct PyModuleDef module_def = {
+    PyModuleDef_HEAD_INIT,
+    "cfaulthandler",
+    "Like faulthandler, but also prints C backtraces.\n\n"
+    "On Python 3.14+ this module forwards to the interpreter's built-in "
+    "faulthandler module, whose dumpers print both the Python traceback and "
+    "the native C stack trace.",
+    -1,
+    module_methods,
+};
+
+PyMODINIT_FUNC
+PyInit_cfaulthandler(void)
+{
+    return PyModule_Create(&module_def);
+}
+
+#else  /* PY_VERSION_HEX < 0x030E0000: original in-process implementation */
 
 #define PUTS(fd, str) _Py_write_noraise(fd, str, strlen(str))
 
@@ -108,6 +242,33 @@ extern Py_ssize_t _Py_write_noraise(
     int fd,
     const void *buf,
     size_t count);
+extern void _Py_DumpHexadecimal(
+    int fd,
+    uintptr_t value,
+    Py_ssize_t width);
+
+/* ---------------------------------------------------------------------------
+ * Compatibility with newer CPython releases.
+ *
+ * cfaulthandler is a fork of the built-in faulthandler module, but it runs as
+ * a third-party extension module and therefore can only use the public C API.
+ * A few helpers it relied on were private-but-exported in 3.11 and have since
+ * been made public under new names (3.13), so use whichever name exists.
+ * ------------------------------------------------------------------------- */
+
+/* _PyLong_AsInt() -> PyLong_AsInt(), public since 3.13. */
+#if PY_VERSION_HEX >= 0x030D0000
+#  define cf_Long_AsInt PyLong_AsInt
+#else
+#  define cf_Long_AsInt _PyLong_AsInt
+#endif
+
+/* _PyThreadState_UncheckedGet() -> PyThreadState_GetUnchecked(), public since 3.13. */
+#if PY_VERSION_HEX >= 0x030D0000
+#  define cf_ThreadState_UncheckedGet PyThreadState_GetUnchecked
+#else
+#  define cf_ThreadState_UncheckedGet _PyThreadState_UncheckedGet
+#endif
 
 typedef struct {
     int signum;
@@ -175,8 +336,11 @@ static fault_handler_t cfaulthandler_handlers[] = {
        handler fails in cfaulthandler_fatal_error() */
     {SIGSEGV, 0, "Segmentation fault", }
 };
-static const size_t cfaulthandler_nsignals = \
-    Py_ARRAY_LENGTH(cfaulthandler_handlers);
+/* Plain sizeof division instead of Py_ARRAY_LENGTH(): since 3.14 that macro
+   embeds a build-time type assertion (gh-158810) which is not a constant
+   expression, and so cannot initialize a static variable. */
+static const size_t cfaulthandler_nsignals =
+    sizeof(cfaulthandler_handlers) / sizeof(cfaulthandler_handlers[0]);
 
 #ifdef CFAULTHANDLER_USE_ALT_STACK
 static stack_t stack;
@@ -213,7 +377,7 @@ cfaulthandler_get_fileno(PyObject **file_ptr)
         }
     }
     else if (PyLong_Check(file)) {
-        fd = _PyLong_AsInt(file);
+        fd = cf_Long_AsInt(file);
         if (fd == -1 && PyErr_Occurred())
             return -1;
         if (fd < 0) {
@@ -259,7 +423,7 @@ cfaulthandler_get_fileno(PyObject **file_ptr)
 static PyThreadState*
 get_thread_state(void)
 {
-    PyThreadState *tstate = _PyThreadState_UncheckedGet();
+    PyThreadState *tstate = cf_ThreadState_UncheckedGet();
     if (tstate == NULL) {
         /* just in case but very unlikely... */
         PyErr_SetString(PyExc_RuntimeError,
@@ -283,7 +447,7 @@ cfaulthandler_dump_c_traceback(int fd)
     is 8192 bytes (on my machine, at least) so 400 shouldn't blow the stack. */
     void *frames[CFAULTHANDLER_MAX_C_FRAMES];
 
-    int n_frames = backtrace(&frames, CFAULTHANDLER_MAX_C_FRAMES);
+    int n_frames = backtrace(frames, CFAULTHANDLER_MAX_C_FRAMES);
     backtrace_symbols_fd(frames, n_frames, fd);
 
     if (n_frames == CFAULTHANDLER_MAX_C_FRAMES) {
@@ -744,10 +908,16 @@ cancel_dump_traceback_later(void)
 #define SEC_TO_US (1000 * 1000)
 
 static char*
-format_timeout(_PyTime_t us)
+format_timeout(int64_t us)
 {
     unsigned long sec, min, hour;
-    char buffer[100];
+    /* Returned to the caller, which releases it with PyMem_Free() once the
+       watchdog thread is done, so it must come from the PyMem domain.
+       (_PyMem_Strdup() used to do this; it is interpreter-internal now.) */
+    char *buffer = PyMem_Malloc(100);
+    if (buffer == NULL) {
+        return NULL;
+    }
 
     /* the downcast is safe: the caller check that 0 < us <= LONG_MAX */
     sec = (unsigned long)(us / SEC_TO_US);
@@ -759,16 +929,59 @@ format_timeout(_PyTime_t us)
     min %= 60;
 
     if (us != 0) {
-        PyOS_snprintf(buffer, sizeof(buffer),
+        PyOS_snprintf(buffer, 100,
                       "Timeout (%lu:%02lu:%02lu.%06u)!\n",
                       hour, min, sec, (unsigned int)us);
     }
     else {
-        PyOS_snprintf(buffer, sizeof(buffer),
+        PyOS_snprintf(buffer, 100,
                       "Timeout (%lu:%02lu:%02lu)!\n",
                       hour, min, sec);
     }
-    return _PyMem_Strdup(buffer);
+    return buffer;
+}
+
+/* Convert a timeout argument (seconds; float or int) to whole microseconds.
+
+   This replaces _PyTime_FromSecondsObject(..., _PyTime_ROUND_TIMEOUT) followed
+   by _PyTime_AsMicroseconds(..., _PyTime_ROUND_TIMEOUT), which lived in the
+   public pytime.h until 3.12 and is only reachable from interpreter-internal
+   headers (_PyTime_ROUND_TIMEOUT / _PyTime_t) since 3.13. Only the rounding
+   behaviour that faulthandler relies on is needed here:
+
+   - round the timeout UP to a whole microsecond, so a watchdog never fires
+     earlier than requested;
+   - non-finite values are rejected, out-of-range values raise OverflowError;
+   - non-positive results are accepted here and rejected by the caller with
+     "timeout must be greater than 0", exactly like before.
+
+   Returns 0 on success, -1 with a Python exception set on failure. */
+static int
+timeout_us_from_object(PyObject *obj, int64_t *result)
+{
+    PyObject *as_float = PyNumber_Float(obj);   /* accepts float, int, __index__ */
+    if (as_float == NULL) {
+        return -1;
+    }
+    double secs = PyFloat_AS_DOUBLE(as_float);
+    Py_DECREF(as_float);
+
+    if (isnan(secs)) {
+        PyErr_SetString(PyExc_ValueError, "Invalid value NaN (not a number)");
+        return -1;
+    }
+    double us = secs * (double)SEC_TO_US;
+    /* 9e18 us leaves headroom below INT64_MAX (~9.22e18) for the ceil below. */
+    if (!(us >= -9.0e18 && us <= 9.0e18)) {
+        PyErr_SetString(PyExc_OverflowError, "timeout value is too large");
+        return -1;
+    }
+    int64_t whole = (int64_t)us;               /* truncates toward zero */
+    if ((double)whole < us) {                  /* ...so bump positives up */
+        whole++;
+    }
+    *result = whole;
+    return 0;
 }
 
 static PyObject*
@@ -777,7 +990,7 @@ cfaulthandler_dump_traceback_later(PyObject *self,
 {
     static char *kwlist[] = {"timeout", "repeat", "file", "exit", NULL};
     PyObject *timeout_obj;
-    _PyTime_t timeout, timeout_us;
+    int64_t timeout_us;
     int repeat = 0;
     PyObject *file = NULL;
     int fd;
@@ -791,11 +1004,9 @@ cfaulthandler_dump_traceback_later(PyObject *self,
         &timeout_obj, &repeat, &file, &exit))
         return NULL;
 
-    if (_PyTime_FromSecondsObject(&timeout, timeout_obj,
-                                  _PyTime_ROUND_TIMEOUT) < 0) {
+    if (timeout_us_from_object(timeout_obj, &timeout_us) < 0) {
         return NULL;
     }
-    timeout_us = _PyTime_AsMicroseconds(timeout, _PyTime_ROUND_TIMEOUT);
     if (timeout_us <= 0) {
         PyErr_SetString(PyExc_ValueError, "timeout must be greater than 0");
         return NULL;
@@ -1518,3 +1729,5 @@ PyInit_cfaulthandler(void)
 {
     return PyModuleDef_Init(&module_def);
 }
+
+#endif  /* PY_VERSION_HEX >= 0x030E0000 */
